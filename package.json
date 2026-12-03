@@ -1,0 +1,22 @@
+{
+  "name": "manaofc-baileys",
+  "version": "0.0.12",
+  "description": "High performance WhatsApp Web API.",
+  "main": "index.js",
+  "license": "MIT",
+  "author": "manaofc",
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "whatsapp-bot",
+    "whatsapp-web",
+    "multi-device",
+    "html",
+    "ai-rich",
+    "message-builder",
+    "embedded-screen"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}
