@@ -57,6 +57,7 @@ The package is **self-contained**: core dependencies (including a pino-compatibl
 | Login without QR scan | pairing code | [Pairing Code](#-pairing-code) |
 | Handle incoming messages | `messages.upsert` | [Receiving Messages](#-receiving-messages) |
 | Run bot commands from voice notes | `voiceRecognition` option, `voice.command` event | [Voice Commands](#-voice-commands) |
+| Run bot commands from plain text with an AI router | `aiCommand` option, `ai.command` event | [AI Commands](#-ai-commands) |
 | Send text, image, video, document, location, poll | `sock.sendMessage` | [Sending Messages](#-sending-messages) |
 | Send buttons / lists | `buttons` / `sections` / `interactiveButtons` payload | [Interactive Messages](#-interactive-messages) |
 | Send album | album message content | [Album](#-album) |
@@ -363,6 +364,75 @@ The matching helpers are exported too: `normalizeVoiceText`, `matchVoiceWakePhra
 
 > [!WARNING]
 > `voice.command` fires for any sender who gets past your filters, including people in groups. Check `senderJid` (or use `shouldProcess`) before running anything that changes data or sends money.
+
+---
+
+## 🤖 AI Commands
+
+Run bot commands from plain messages with no prefix, such as `lelena song denna`. Your code provides the command list and the AI router. The package sends the message and the command list to the router, then emits `ai.command` with a ready-to-run command text such as `.song lelena`.
+
+```js
+import { makeWASocket, createAiCommandRouter } from 'manaofc-baileys'
+
+const sock = makeWASocket({
+  auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
+  logger,
+  aiCommand: {
+    enabled: true,
+    commands: [
+      { name: 'song', desc: 'download a song by name or YouTube link' },
+      { name: 'menu', desc: 'show the command list' }
+    ],
+    // model has no default. Set it yourself, e.g. from an env var.
+    route: createAiCommandRouter({ apiKey: process.env.OPENAI_API_KEY, model: process.env.AI_COMMAND_MODEL }),
+    // Recommended: only accept commands from people you trust.
+    shouldProcess: ({ senderJid }) => ALLOWED_JIDS.includes(senderJid)
+  }
+})
+
+sock.ev.on('ai.command', async (event) => {
+  // event.commandText is ready to run, e.g. ".song lelena"
+  // pass it to your own command handler here
+})
+```
+
+### How a message is handled
+
+- Messages that start with a prefix (`.` by default) are skipped. Your normal command handler gets them.
+- By default only messages from the paired account's own self-chat are routed. Use `shouldProcess` to allow other senders.
+- The router must answer `{ command, args, confidence }`, or `{ command: 'none' }` when nothing matches. Anything else is ignored.
+- A command that is not in `commands` is blocked. So is any command in `denyCommands` or in the default deny list: `restart`, `shutdown`, `eval`, `exec`, `broadcast`, `bc`, `block`, `unblock`, `kick`, `delete`, `del`, `promote`, `demote`, `set`, `update`, `leave`, `join`.
+- Replies with a `confidence` below `minConfidence` are blocked.
+- A router that throws or runs past `timeoutMs` is logged and ignored. Other messages are not affected.
+
+### Events
+
+| Event | Emitted when |
+|---|---|
+| `ai.command` | the router proposed a command and it passed every check |
+| `ai.command.blocked` | the router proposed a command that was blocked. `reason` is `low_confidence`, `unknown_command` or `denied` |
+
+Event fields for `ai.command`: `command`, `args`, `confidence`, `commandText`, plus `message`, `text`, `chatJid`, `senderJid` and `isGroup`.
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `enabled` | — | Must be `true`, otherwise nothing is bound. |
+| `route` | — | Required. `async ({ text, commands }) => reply`. Use `createAiCommandRouter` or your own function. |
+| `commands` | `[]` | `{ name, desc }` objects, plain names, or a function that returns them. Only these names can run. |
+| `shouldProcess(context)` | self-chat only | Return `true` to route a message. |
+| `prefixes` | `['.']` | Messages starting with one of these are skipped. |
+| `denyCommands` | — | Extra command names that the AI can never run. Added to the default list. |
+| `minConfidence` | `0.7` | Replies below this are blocked. |
+| `timeoutMs` | `15000` | Router timeout in milliseconds. |
+
+`createAiCommandRouter({ apiKey, model, url, timeoutMs })` works with any OpenAI-compatible chat endpoint. `url` defaults to `https://api.openai.com/v1/chat/completions`. `model` is required.
+
+The matching helper `parseAiCommandReply` is exported too.
+
+> [!WARNING]
+> An AI router can misread text. The command list, the deny list and `minConfidence` reduce the risk but do not remove it. Keep `shouldProcess` tight. If your own handler also runs unprefixed commands, the same message can run twice.
 
 ---
 
