@@ -127810,8 +127810,13 @@ var __manaofcAiCommand = (() => {
         "Available commands:",
         list || "(none)"
       ].join("\n");
-      const headers = { "Content-Type": "application/json" };
+      const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
       if (hasKey) headers.Authorization = `Bearer ${String(options.apiKey).trim()}`;
+      // OpenRouter recommends these; harmless for other providers
+      if (/openrouter\.ai/i.test(url)) {
+        if (!headers["HTTP-Referer"]) headers["HTTP-Referer"] = "https://manaofc-site.vercel.app";
+        if (!headers["X-Title"]) headers["X-Title"] = "MANAOFC LITE";
+      }
       const body = {
         model,
         temperature: 0,
@@ -127821,7 +127826,9 @@ var __manaofcAiCommand = (() => {
         ]
       };
       // OpenAI supports response_format; free Pollinations may ignore or reject it
-      if (hasKey) body.response_format = { type: "json_object" };
+      // json_object is optional: some OpenRouter / proxy models reject it.
+      // The system prompt still asks for JSON; parseAiCommandReply extracts it.
+      if (hasKey && options.json !== false) body.response_format = { type: "json_object" };
       const response = await withTimeout(globalThis.fetch(url, {
         method: "POST",
         headers,
