@@ -383,8 +383,13 @@ const sock = makeWASocket({
       { name: 'song', desc: 'download a song by name or YouTube link' },
       { name: 'menu', desc: 'show the command list' }
     ],
-    // model has no default. Set it yourself, e.g. from an env var.
-    route: createAiCommandRouter({ apiKey: process.env.OPENAI_API_KEY, model: process.env.AI_COMMAND_MODEL }),
+    // Free (no key): createAiCommandRouter() uses Pollinations.
+    // Paid: pass apiKey + model, e.g. from env vars.
+    route: createAiCommandRouter(
+      process.env.OPENAI_API_KEY
+        ? { apiKey: process.env.OPENAI_API_KEY, model: process.env.AI_COMMAND_MODEL || 'gpt-4o-mini' }
+        : {}
+    ),
     // Recommended: only accept commands from people you trust.
     shouldProcess: ({ senderJid }) => ALLOWED_JIDS.includes(senderJid)
   }
@@ -427,7 +432,7 @@ Event fields for `ai.command`: `command`, `args`, `confidence`, `commandText`, p
 | `minConfidence` | `0.7` | Replies below this are blocked. |
 | `timeoutMs` | `15000` | Router timeout in milliseconds. |
 
-`createAiCommandRouter({ apiKey, model, url, timeoutMs })` works with any OpenAI-compatible chat endpoint. `url` defaults to `https://api.openai.com/v1/chat/completions`. `model` is required.
+`createAiCommandRouter({ apiKey, model, url, timeoutMs })` works with any OpenAI-compatible chat endpoint. **`apiKey` is optional.** Without it, the free Pollinations endpoint (`https://text.pollinations.ai/openai`, model `openai`) is used — no key needed. With `apiKey`, `url` defaults to `https://api.openai.com/v1/chat/completions` and `model` is required.
 
 The matching helper `parseAiCommandReply` is exported too.
 
