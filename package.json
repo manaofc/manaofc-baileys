@@ -1,6 +1,6 @@
 {
   "name": "manaofc-baileys",
-  "version": "0.0.13",
+  "version": "0.0.12",
   "description": "High performance WhatsApp Web API.",
   "main": "index.js",
   "license": "MIT",

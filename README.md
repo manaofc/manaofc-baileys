@@ -56,8 +56,6 @@ The package is **self-contained**: core dependencies (including a pino-compatibl
 | Login and stay logged in | `useMultiFileAuthState` | [Session Storage](#-session-storage) |
 | Login without QR scan | pairing code | [Pairing Code](#-pairing-code) |
 | Handle incoming messages | `messages.upsert` | [Receiving Messages](#-receiving-messages) |
-| Run bot commands from voice notes | `voiceRecognition` option, `voice.command` event | [Voice Commands](#-voice-commands) |
-| Run bot commands from plain text with an AI router | `aiCommand` option, `ai.command` event | [AI Commands](#-ai-commands) |
 | Send text, image, video, document, location, poll | `sock.sendMessage` | [Sending Messages](#-sending-messages) |
 | Send buttons / lists | `buttons` / `sections` / `interactiveButtons` payload | [Interactive Messages](#-interactive-messages) |
 | Send album | album message content | [Album](#-album) |
@@ -303,136 +301,6 @@ const {
   isJidNewsletter
 } = require('manaofc-baileys')
 ```
-
----
-
-## 🎙️ Voice Commands
-
-Turn incoming voice notes into bot commands. A voice note is downloaded, passed to **your** speech-to-text function, and checked against wake phrases. The package does not include a speech engine, so you provide `transcribe`.
-
-```js
-const sock = makeWASocket({
-  auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
-  logger,
-  voiceRecognition: {
-    enabled: true,
-    wakePhrases: ['hey bot', 'bot'],
-    // Your speech-to-text. Receives the audio buffer and mimetype, returns the text.
-    transcribe: async ({ buffer, mimetype }) => {
-      const text = await mySpeechToText(buffer, mimetype)
-      return { text, language: 'en' }
-    },
-    // Recommended: only accept commands from people you trust.
-    shouldProcess: ({ senderJid }) => ALLOWED_JIDS.includes(senderJid)
-  }
-})
-
-sock.ev.on('voice.command', async (event) => {
-  // commandText is the transcript with the wake phrase removed, normalized to lowercase
-  if (event.commandText === 'ping') {
-    await sock.sendMessage(event.chatJid, { text: 'pong' })
-  }
-})
-```
-
-### Events
-
-| Event | Emitted when |
-|---|---|
-| `voice.transcription` | a voice note produced a transcript |
-| `voice.command` | the transcript matched a wake phrase, or was a voice reply to one of your messages |
-
-Event fields: `transcript`, `commandText`, `activation` (`'wake-phrase'`, `'quoted'` or `null`), `wakePhrase`, plus `message`, `audioMessage`, `chatJid`, `senderJid` and `isGroup`. Anything your `transcribe` returns (for example `language` or `confidence`) is added to the event as well.
-
-### Options
-
-| Option | Default | Meaning |
-|---|---|---|
-| `enabled` | — | Must be `true`, otherwise nothing is bound. |
-| `transcribe` | — | Required. Return a string, or an object with `text`. |
-| `wakePhrases` | — | Static wake phrase or array of phrases. |
-| `getWakePhrases(context)` | — | Per-chat or per-sender phrases, merged with `wakePhrases`. |
-| `shouldProcess(context)` | — | Return `false` to skip a note before it is downloaded. |
-| `pttOnly` | `true` | Only push-to-talk voice notes. |
-| `allowFromMe` | `false` | Also process your own voice notes. |
-| `allowQuotedActivation` | `true` | A voice reply to one of your messages runs as a command without a wake phrase. |
-| `maxDuration` | `60` | Seconds. Longer notes are skipped. |
-| `maxBytes` | `16 MB` | Larger notes are skipped. |
-| `downloadOptions` | — | Passed to the media download. |
-
-The matching helpers are exported too: `normalizeVoiceText`, `matchVoiceWakePhrase` and `removeVoiceWakePhrase`.
-
-> [!WARNING]
-> `voice.command` fires for any sender who gets past your filters, including people in groups. Check `senderJid` (or use `shouldProcess`) before running anything that changes data or sends money.
-
----
-
-## 🤖 AI Commands
-
-Run bot commands from plain messages with no prefix, such as `lelena song denna`. Your code provides the command list and the AI router. The package sends the message and the command list to the router, then emits `ai.command` with a ready-to-run command text such as `.song lelena`.
-
-```js
-import { makeWASocket, createAiCommandRouter } from 'manaofc-baileys'
-
-const sock = makeWASocket({
-  auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
-  logger,
-  aiCommand: {
-    enabled: true,
-    commands: [
-      { name: 'song', desc: 'download a song by name or YouTube link' },
-      { name: 'menu', desc: 'show the command list' }
-    ],
-    // model has no default. Set it yourself, e.g. from an env var.
-    route: createAiCommandRouter({ apiKey: process.env.OPENAI_API_KEY, model: process.env.AI_COMMAND_MODEL }),
-    // Recommended: only accept commands from people you trust.
-    shouldProcess: ({ senderJid }) => ALLOWED_JIDS.includes(senderJid)
-  }
-})
-
-sock.ev.on('ai.command', async (event) => {
-  // event.commandText is ready to run, e.g. ".song lelena"
-  // pass it to your own command handler here
-})
-```
-
-### How a message is handled
-
-- Messages that start with a prefix (`.` by default) are skipped. Your normal command handler gets them.
-- By default only messages from the paired account's own self-chat are routed. Use `shouldProcess` to allow other senders.
-- The router must answer `{ command, args, confidence }`, or `{ command: 'none' }` when nothing matches. Anything else is ignored.
-- A command that is not in `commands` is blocked. So is any command in `denyCommands` or in the default deny list: `restart`, `shutdown`, `eval`, `exec`, `broadcast`, `bc`, `block`, `unblock`, `kick`, `delete`, `del`, `promote`, `demote`, `set`, `update`, `leave`, `join`.
-- Replies with a `confidence` below `minConfidence` are blocked.
-- A router that throws or runs past `timeoutMs` is logged and ignored. Other messages are not affected.
-
-### Events
-
-| Event | Emitted when |
-|---|---|
-| `ai.command` | the router proposed a command and it passed every check |
-| `ai.command.blocked` | the router proposed a command that was blocked. `reason` is `low_confidence`, `unknown_command` or `denied` |
-
-Event fields for `ai.command`: `command`, `args`, `confidence`, `commandText`, plus `message`, `text`, `chatJid`, `senderJid` and `isGroup`.
-
-### Options
-
-| Option | Default | Meaning |
-|---|---|---|
-| `enabled` | — | Must be `true`, otherwise nothing is bound. |
-| `route` | — | Required. `async ({ text, commands }) => reply`. Use `createAiCommandRouter` or your own function. |
-| `commands` | `[]` | `{ name, desc }` objects, plain names, or a function that returns them. Only these names can run. |
-| `shouldProcess(context)` | self-chat only | Return `true` to route a message. |
-| `prefixes` | `['.']` | Messages starting with one of these are skipped. |
-| `denyCommands` | — | Extra command names that the AI can never run. Added to the default list. |
-| `minConfidence` | `0.7` | Replies below this are blocked. |
-| `timeoutMs` | `15000` | Router timeout in milliseconds. |
-
-`createAiCommandRouter({ apiKey, model, url, timeoutMs })` works with any OpenAI-compatible chat endpoint. `url` defaults to `https://api.openai.com/v1/chat/completions`. `model` is required.
-
-The matching helper `parseAiCommandReply` is exported too.
-
-> [!WARNING]
-> An AI router can misread text. The command list, the deny list and `minConfidence` reduce the risk but do not remove it. Keep `shouldProcess` tight. If your own handler also runs unprefixed commands, the same message can run twice.
 
 ---
 
@@ -913,7 +781,6 @@ Anyone with your auth folder can act as the account. Keep it private and out of 
 - **WhiskeySockets / Baileys** and the wider Baileys community — core WhatsApp Web protocol work
 - **adiwajshing** — original Baileys
 - **manaofc** — performance-oriented fork, packaging, and maintenance of this distribution
-- **rexxhayanasi** — `@rexxhayanasi/elaina-baileys`, the source of the voice command recognition module (MIT)
 
 Modifications and packaging for **manaofc-baileys** are maintained by **manaofc**. Upstream copyright and license notices still apply to derived code.
 
