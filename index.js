@@ -121180,30 +121180,62 @@ var wMexQuery = (variables, queryId, query, generateMessageTag) => {
 var executeWMexQuery = async (variables, queryId, dataPath, query, generateMessageTag) => {
   const result = await wMexQuery(variables, queryId, query, generateMessageTag);
   const child = getBinaryNodeChild(result, "result");
+  const writePaths = ["xwa2_newsletter_join_v2", "xwa2_newsletter_leave_v2", "xwa2_newsletter_mute_v2", "xwa2_newsletter_unmute_v2", "xwa2_newsletter_update", "xwa2_newsletter_update_user_setting"];
+  const actionLabel = () => {
+    const p = dataPath || "";
+    return p.startsWith("xwa2_") ? p.substring(5).replace(/_/g, " ") : p.replace(/_/g, " ");
+  };
+  const tryParseJson = (raw) => {
+    if (!raw) return null;
+    // Direct parse
+    try { return JSON.parse(raw); } catch {}
+    // Strip BOM / leading binary framing, take outermost { ... }
+    const cleaned = String(raw).replace(/^\uFEFF/, "");
+    const jsonStart = cleaned.indexOf("{");
+    const jsonEnd = cleaned.lastIndexOf("}");
+    if (jsonStart >= 0 && jsonEnd > jsonStart) {
+      try { return JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1)); } catch {}
+    }
+    // Some clients return base64-wrapped JSON
+    const b64 = cleaned.trim();
+    if (/^[A-Za-z0-9+/=\s]+$/.test(b64) && b64.length > 8) {
+      try {
+        const decoded = Buffer.from(b64.replace(/\s+/g, ""), "base64").toString("utf8");
+        const s = decoded.indexOf("{");
+        const e = decoded.lastIndexOf("}");
+        if (s >= 0 && e > s) return JSON.parse(decoded.slice(s, e + 1));
+      } catch {}
+    }
+    return null;
+  };
   if (child?.content) {
-    // Android device identity sometimes returns non-JSON / binary-prefixed content for w:mex.
-    // Parse safely so newsletter follow/mute/etc. do not crash the bot.
+    // Android / alternate device identity sometimes returns non-JSON or binary-prefixed content for w:mex.
     let raw = "";
     try {
-      raw = Buffer.isBuffer(child.content) ? child.content.toString("utf8") : String(child.content);
+      if (Buffer.isBuffer(child.content)) {
+        raw = child.content.toString("utf8");
+        // If utf8 looks like garbage, try latin1 then re-decode common patterns
+        if (raw.includes("\u0000") || /[\x00-\x08\x0e-\x1f]/.test(raw.slice(0, 40))) {
+          const latin = child.content.toString("latin1");
+          const s = latin.indexOf("{");
+          if (s >= 0) raw = latin.slice(s);
+        }
+      } else {
+        raw = String(child.content);
+      }
     } catch {
       raw = "";
     }
-    // Strip leading non-JSON junk (binary framing) if present
-    const jsonStart = raw.indexOf("{");
-    const jsonEnd = raw.lastIndexOf("}");
-    const candidate = jsonStart >= 0 && jsonEnd > jsonStart ? raw.slice(jsonStart, jsonEnd + 1) : raw.trim();
-    let data = null;
-    try {
-      data = JSON.parse(candidate);
-    } catch (e) {
-      // If WA returned an empty/ack-only node, treat as soft success for write ops (follow/unfollow/mute)
-      const writePaths = ["xwa2_newsletter_join_v2", "xwa2_newsletter_leave_v2", "xwa2_newsletter_mute_v2", "xwa2_newsletter_unmute_v2"];
+    const data = tryParseJson(raw);
+    if (!data) {
       if (writePaths.includes(dataPath)) {
         return { id: variables?.newsletter_id || null, state: "ok_unparsed" };
       }
-      const action = (dataPath || "").startsWith("xwa2_") ? dataPath.substring(5).replace(/_/g, " ") : dataPath?.replace(/_/g, " ");
-      throw new import_boom13.Boom(`Failed to ${action}, response was not valid JSON.`, { statusCode: 400, data: { preview: raw.slice(0, 120) } });
+      // Empty / ack-only node with no body: treat metadata as not found rather than hard crash
+      if (!raw || !raw.trim()) {
+        throw new import_boom13.Boom(`Failed to ${actionLabel()}, empty response from WhatsApp.`, { statusCode: 404, data: { preview: "" } });
+      }
+      throw new import_boom13.Boom(`Failed to ${actionLabel()}, response was not valid JSON.`, { statusCode: 400, data: { preview: raw.slice(0, 160) } });
     }
     if (data.errors && data.errors.length > 0) {
       const errorMessages = data.errors.map((err) => err.message || "Unknown error").join(", ");
@@ -121211,17 +121243,26 @@ var executeWMexQuery = async (variables, queryId, dataPath, query, generateMessa
       const errorCode = firstError.extensions?.error_code || 400;
       throw new import_boom13.Boom(`GraphQL server error: ${errorMessages}`, { statusCode: errorCode, data: firstError });
     }
-    const response = dataPath ? data?.data?.[dataPath] : data?.data;
-    if (typeof response !== "undefined") {
-      return response;
+    // Prefer exact path, then common newsletter keys WA has used across versions
+    if (dataPath && data?.data && typeof data.data === "object") {
+      if (typeof data.data[dataPath] !== "undefined") return data.data[dataPath];
+      const alts = ["xwa2_newsletter", "xwa2_newsletter_metadata", "xwa2_newsletter_join_v2", "xwa2_newsletter_leave_v2", "xwa2_newsletter_create", "xwa2_newsletter_update"];
+      for (const k of alts) {
+        if (typeof data.data[k] !== "undefined") return data.data[k];
+      }
     }
-    // Some WA builds return { data: null } or empty data for successful follow
-    if (data && (data.data === null || typeof data.data === "object")) {
+    if (typeof data?.data !== "undefined") {
       return data.data ?? { ok: true };
     }
+    // Some builds return the newsletter object at the top level
+    if (data && (data.id || data.thread_metadata || data.result)) {
+      return data.result || data;
+    }
+  } else if (writePaths.includes(dataPath)) {
+    // No result child at all on write ops — WA sometimes only ACKs
+    return { id: variables?.newsletter_id || null, state: "ok_empty" };
   }
-  const action = (dataPath || "").startsWith("xwa2_") ? dataPath.substring(5).replace(/_/g, " ") : dataPath?.replace(/_/g, " ");
-  throw new import_boom13.Boom(`Failed to ${action}, unexpected response structure.`, { statusCode: 400, data: result });
+  throw new import_boom13.Boom(`Failed to ${actionLabel()}, unexpected response structure.`, { statusCode: 400, data: result });
 };
 
 // src/Socket/socket.ts
@@ -123701,8 +123742,26 @@ var makeNewsletterSocket = (config) => {
           type: type.toUpperCase()
         }
       };
-      const result = await executeWMexQuery2(variables, "6563316087068696" /* METADATA */, "xwa2_newsletter" /* xwa2_newsletter_metadata */);
-      return parseNewsletterMetadata(result);
+      // WhatsApp rotates MEX query IDs; try current then known alternates.
+      const metaQueryIds = [
+        "6563316087068696", // current WhiskeySockets METADATA
+        "6620195908089573"  // older / alternate METADATA used by several forks
+      ];
+      let lastErr = null;
+      for (const qid of metaQueryIds) {
+        try {
+          const result = await executeWMexQuery2(variables, qid, "xwa2_newsletter");
+          const parsed = parseNewsletterMetadata(result);
+          if (parsed) return parsed;
+        } catch (e) {
+          lastErr = e;
+          // Only retry on parse / unexpected structure; rethrow auth / not-allowed
+          const msg = String(e && e.message || e || "");
+          if (/not allowed|forbidden|logged out|connection closed|401|403/i.test(msg)) throw e;
+        }
+      }
+      if (lastErr) throw lastErr;
+      return null;
     },
     newsletterFollow: (jid) => {
       return executeWMexQuery2({ newsletter_id: jid }, "24404358912487870" /* FOLLOW */, "xwa2_newsletter_join_v2" /* xwa2_newsletter_join_v2 */);
