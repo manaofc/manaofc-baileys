@@ -127583,7 +127583,7 @@ var makeWASocket = (config) => {
   };
   return makeCommunitiesSocket(newConfig);
 };
-var Socket_default = makeWASocket;
+var Socket_default = (config) => __manaofcDecorate(makeWASocket(config));
 
 // src/WAM/constants.ts
 var WEB_EVENTS = [
@@ -151280,3 +151280,99 @@ for (const k of Object.keys(__manaofcMessageBuilder)) {
   if (!(k in module.exports)) module.exports[k] = __manaofcMessageBuilder[k];
 }
 module.exports.MB = __manaofcMessageBuilder.MB;
+
+// ===========================================================================
+// manaofc-baileys extras
+// Ported from chama-mod-framework (safe subset):
+//   - WhatsApp Video Notes (PTV, round live bubble)  -> sock.sendPTV()
+//   - Voice / Video call links                       -> sock.createVoiceCallLink(), sock.createVideoCallLink()
+//   - Incoming call listener + auto-reject           -> sock.onCall(), sock.setAutoReject()
+// Not included: outbound call ringing and live VoIP media streaming.
+// ===========================================================================
+function __manaofcDecorate(sock) {
+  if (!sock || sock.__manaofcExtras) return sock;
+  Object.defineProperty(sock, "__manaofcExtras", { value: true, enumerable: false });
+
+  const callListeners = new Set();
+  let autoRejectEnabled = false;
+  let autoRejectMessage = "Calls are not accepted on this automated WhatsApp number.";
+
+  // ---- PTV (round video note) ---------------------------------------------
+  // video: Buffer | { url } | local file path | http(s) URL string
+  sock.sendPTV = async (jid, video, options = {}) => {
+    let media = video;
+    if (typeof video === "string") {
+      media = /^https?:\/\//i.test(video) ? { url: video } : require("fs").readFileSync(video);
+    }
+    const content = {
+      video: media,
+      ptv: true,
+      mimetype: options.mimetype || "video/mp4"
+    };
+    return sock.sendMessage(jid, content, options.quoted ? { quoted: options.quoted } : undefined);
+  };
+
+  // ---- Call links (voice / video) -----------------------------------------
+  const createLink = async (type, event, timeoutMs) => {
+    const token = await sock.createCallLink(type, event, timeoutMs);
+    if (!token) throw new Error("WhatsApp returned an empty call link token");
+    return { token, type, url: `https://call.whatsapp.com/${type}/${token}` };
+  };
+  sock.createVoiceCallLink = (event, timeoutMs) => createLink("audio", event, timeoutMs);
+  sock.createVideoCallLink = (event, timeoutMs) => createLink("video", event, timeoutMs);
+
+  // ---- Incoming calls ------------------------------------------------------
+  const toCallContext = (call) => {
+    const callerJid = call.from || call.chatId;
+    return {
+      call,
+      callId: call.id,
+      status: call.status,
+      isIncoming: call.status === "offer",
+      isVideo: !!call.isVideo,
+      isGroup: !!call.isGroup,
+      callerJid,
+      callerPn: call.callerPn,
+      date: call.date,
+      reject: () => sock.rejectCall(call.id, callerJid)
+    };
+  };
+
+  sock.onCall = (listener) => {
+    callListeners.add(listener);
+    return () => callListeners.delete(listener);
+  };
+
+  sock.setAutoReject = (enabled, message) => {
+    autoRejectEnabled = !!enabled;
+    if (message !== undefined) autoRejectMessage = message;
+    return sock;
+  };
+
+  sock.ev.on("call", async (calls) => {
+    for (const call of calls) {
+      const ctx = toCallContext(call);
+
+      if (autoRejectEnabled && ctx.isIncoming) {
+        try {
+          await ctx.reject();
+          if (autoRejectMessage) {
+            await sock.sendMessage(ctx.callerJid, { text: `\u{1F4F5} ${autoRejectMessage}` });
+          }
+        } catch (err) {
+          console.error("[manaofc-baileys] auto-reject failed:", err);
+        }
+      }
+
+      for (const listener of callListeners) {
+        try {
+          await listener(ctx);
+        } catch (err) {
+          console.error("[manaofc-baileys] call listener error:", err);
+        }
+      }
+    }
+  });
+
+  return sock;
+}

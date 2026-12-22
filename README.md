@@ -45,7 +45,8 @@ The package is **self-contained**: core dependencies (including a pino-compatibl
 | 📊 Polls & Reactions | Create polls and react to messages |
 | 📍 Presence | Online, typing, recording, paused |
 | 🔒 Privacy | Block/unblock, profile picture, status, last seen |
-| 📞 Calls | Call-related protocol surfaces (incoming/outgoing handling) |
+| 📹 Video Notes (PTV) | Send round camera video notes (push-to-video bubbles) with `sendPTV` |
+| 📞 Calls & Call Links | Create voice/video call links, listen for incoming calls, auto-reject |
 | 🗄️ Auth State | Multi-file auth state + cacheable Signal key store |
 | 📦 Self-contained | Single package — no mandatory peer dependencies for basic use |
 
@@ -59,6 +60,9 @@ The package is **self-contained**: core dependencies (including a pino-compatibl
 | Send text, image, video, document, location, poll | `sock.sendMessage` | [Sending Messages](#-sending-messages) |
 | Send buttons / lists | `buttons` / `sections` / `interactiveButtons` payload | [Interactive Messages](#-interactive-messages) |
 | Send album | album message content | [Album](#-album) |
+| Send round video note (PTV) | `sock.sendPTV(jid, video)` | [Video Notes (PTV)](#-video-notes-ptv) |
+| Create voice / video call link | `createVoiceCallLink()` / `createVideoCallLink()` | [Call Links](#-call-links--incoming-calls) |
+| Handle or reject incoming calls | `onCall()` / `setAutoReject()` | [Call Links](#-call-links--incoming-calls) |
 | Manage channels | newsletter helpers / `sendMessage` to `@newsletter` | [Newsletter / Channel](#-newsletter--channel) |
 | Manage groups | `groupCreate`, `groupParticipantsUpdate`, … | [Groups](#-groups) |
 | Presence & read receipts | `sendPresenceUpdate`, `readMessages` | [Presence](#-presence--read-receipts) |
@@ -541,6 +545,30 @@ Album-style multi-media messages are supported at the protocol level. Send multi
 
 ---
 
+## 📹 Video Notes (PTV)
+
+WhatsApp video notes are the round, auto-looping camera bubbles. `sendPTV` sends any video as one.
+
+```js
+// Buffer, local file path, http(s) URL, or { url }
+await sock.sendPTV(jid, './intro.mp4')
+
+// With options
+await sock.sendPTV(jid, fs.readFileSync('./intro.mp4'), {
+  mimetype: 'video/mp4', // default
+  quoted: m              // optional: reply to a message
+})
+```
+
+Under the hood this is `sock.sendMessage(jid, { video, ptv: true, mimetype })`, so the raw form also works.
+
+Tips:
+
+- Keep clips short. WhatsApp limits video notes to about one minute.
+- Use MP4 (H.264 video, AAC audio). Square framing looks best because WhatsApp shows the video as a circle.
+
+---
+
 ## 📢 Newsletter / Channel
 
 Channel JIDs end with `@newsletter`. The library includes newsletter-related encoding and socket surfaces so you can:
@@ -606,6 +634,71 @@ sock.ev.process(async (events) => {
   }
 })
 ```
+
+---
+
+## 📞 Call Links & Incoming Calls
+
+These helpers are added to the socket returned by `makeWASocket()`. Existing methods such as `createCallLink`, `rejectCall`, and `sendMessage` are unchanged.
+
+### Call links (voice / video)
+
+Create a WhatsApp call link that anyone with the URL can join:
+
+```js
+const voice = await sock.createVoiceCallLink()
+console.log(voice.url)   // https://call.whatsapp.com/audio/<token>
+
+const video = await sock.createVideoCallLink()
+console.log(video.url)   // https://call.whatsapp.com/video/<token>
+```
+
+Both take an optional event object and timeout in milliseconds: `createVideoCallLink(event?, timeoutMs?)`. Each returns `{ token, type, url }`.
+
+The lower-level `sock.createCallLink(type, event, timeoutMs)` still returns only the token.
+
+### Listening to incoming calls
+
+```js
+const off = sock.onCall(async (ctx) => {
+  console.log(ctx.status, ctx.callerJid, ctx.isVideo ? 'video' : 'voice')
+
+  if (ctx.isIncoming) {
+    await ctx.reject()
+  }
+})
+
+off() // stop listening
+```
+
+Each `ctx` contains:
+
+| Field | Meaning |
+| --- | --- |
+| `callId` | WhatsApp call id |
+| `status` | Event status: `offer`, `accept`, `reject`, `timeout`, `terminate`, … |
+| `isIncoming` | `true` when the status is `offer` |
+| `isVideo` / `isGroup` | Call type |
+| `callerJid` | Who called (or the call's chat) |
+| `callerPn` | Caller phone-number JID when WhatsApp provides it |
+| `date` | When the event arrived |
+| `reject()` | Reject this call |
+
+### Auto-reject
+
+```js
+// Reject every incoming call and send the caller a message
+sock.setAutoReject(true, 'This number does not accept calls.')
+
+// Turn it off
+sock.setAutoReject(false)
+```
+
+Only incoming `offer` events are rejected. The caller gets the message as a normal chat message.
+
+### Scope
+
+This build does not include outbound call ringing or streaming media into live calls. Use call links and incoming-call handling only with people who expect them.
 
 ---
 
@@ -761,6 +854,14 @@ Button / list / native-flow rendering depends on:
 - Message shape compatibility
 
 Test on real Android/iOS clients before relying on a format in production.
+
+### Video note shows as a normal video
+
+Send it with `sendPTV` (or `ptv: true`) and an MP4 file. Very long or non-square clips may be rejected or shown differently.
+
+### Call link creation fails with an empty token
+
+WhatsApp returned no link token. Check that the account is logged in and that the socket is open, then try again.
 
 ### Session security
 
