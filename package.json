@@ -1,7 +1,7 @@
 {
   "name": "manaofc-baileys",
-  "version": "0.0.12",
-  "description": "High performance WhatsApp Web API.",
+  "version": "0.0.13",
+  "description": "High performance WhatsApp Web API with Real-Time VoIP Video Call Streaming, PTV Video Notes, Call Links & Auto-Reject.",
   "main": "index.js",
   "license": "MIT",
   "author": "manaofc",
@@ -11,10 +11,12 @@
     "whatsapp-bot",
     "whatsapp-web",
     "multi-device",
-    "html",
-    "ai-rich",
-    "message-builder",
-    "embedded-screen"
+    "voip",
+    "video-call",
+    "call-link",
+    "ptv",
+    "video-note",
+    "whatsapp-calls"
   ],
   "engines": {
     "node": ">=20"

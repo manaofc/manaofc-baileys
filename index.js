@@ -127583,7 +127583,7 @@ var makeWASocket = (config) => {
   };
   return makeCommunitiesSocket(newConfig);
 };
-var Socket_default = (config) => __manaofcDecorate(makeWASocket(config));
+var Socket_default = makeWASocket;
 
 // src/WAM/constants.ts
 var WEB_EVENTS = [
@@ -151281,98 +151281,341 @@ for (const k of Object.keys(__manaofcMessageBuilder)) {
 }
 module.exports.MB = __manaofcMessageBuilder.MB;
 
-// ===========================================================================
-// manaofc-baileys extras
-// Ported from chama-mod-framework (safe subset):
-//   - WhatsApp Video Notes (PTV, round live bubble)  -> sock.sendPTV()
-//   - Voice / Video call links                       -> sock.createVoiceCallLink(), sock.createVideoCallLink()
-//   - Incoming call listener + auto-reject           -> sock.onCall(), sock.setAutoReject()
-// Not included: outbound call ringing and live VoIP media streaming.
-// ===========================================================================
-function __manaofcDecorate(sock) {
-  if (!sock || sock.__manaofcExtras) return sock;
-  Object.defineProperty(sock, "__manaofcExtras", { value: true, enumerable: false });
 
-  const callListeners = new Set();
-  let autoRejectEnabled = false;
-  let autoRejectMessage = "Calls are not accepted on this automated WhatsApp number.";
+/* ==== manaofc-baileys Call & VoIP layer (from CHAMA MOD) ==== */
+;(function () {
+  "use strict";
+  const crypto = require("crypto");
+  const dgram = require("dgram");
+  const { spawn } = require("child_process");
+  const { EventEmitter } = require("events");
 
-  // ---- PTV (round video note) ---------------------------------------------
-  // video: Buffer | { url } | local file path | http(s) URL string
-  sock.sendPTV = async (jid, video, options = {}) => {
-    let media = video;
-    if (typeof video === "string") {
-      media = /^https?:\/\//i.test(video) ? { url: video } : require("fs").readFileSync(video);
+  class RtpPacketizer {
+    constructor(payloadType = 96, ssrc) {
+      this.payloadType = payloadType;
+      this.sequenceNumber = Math.floor(Math.random() * 65535);
+      this.timestamp = Math.floor(Math.random() * 4294967295);
+      this.ssrc = ssrc || Math.floor(Math.random() * 4294967295);
     }
-    const content = {
-      video: media,
-      ptv: true,
-      mimetype: options.mimetype || "video/mp4"
-    };
-    return sock.sendMessage(jid, content, options.quoted ? { quoted: options.quoted } : undefined);
-  };
+    packetize(payload, marker = false, timeIncrement = 3000) {
+      const header = Buffer.alloc(12);
+      header.writeUInt8(0x80, 0);
+      const ptWithMarker = (marker ? 0x80 : 0x00) | (this.payloadType & 0x7f);
+      header.writeUInt8(ptWithMarker, 1);
+      header.writeUInt16BE(this.sequenceNumber & 0xffff, 2);
+      this.sequenceNumber = (this.sequenceNumber + 1) & 0xffff;
+      header.writeUInt32BE(this.timestamp & 0xffffffff, 4);
+      this.timestamp = (this.timestamp + timeIncrement) & 0xffffffff;
+      header.writeUInt32BE(this.ssrc & 0xffffffff, 8);
+      const payloadBuffer = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+      return Buffer.concat([header, payloadBuffer]);
+    }
+    packetizeVP8(frameChunk, isKeyFrame = false, isFirstChunk = true, isLastChunk = true) {
+      const vp8Descriptor = Buffer.alloc(1);
+      vp8Descriptor.writeUInt8(isFirstChunk ? 0x10 : 0x00, 0);
+      return this.packetize(Buffer.concat([vp8Descriptor, frameChunk]), isLastChunk, 3000);
+    }
+    getSSRC() { return this.ssrc; }
+  }
 
-  // ---- Call links (voice / video) -----------------------------------------
-  const createLink = async (type, event, timeoutMs) => {
-    const token = await sock.createCallLink(type, event, timeoutMs);
-    if (!token) throw new Error("WhatsApp returned an empty call link token");
-    return { token, type, url: `https://call.whatsapp.com/${type}/${token}` };
-  };
-  sock.createVoiceCallLink = (event, timeoutMs) => createLink("audio", event, timeoutMs);
-  sock.createVideoCallLink = (event, timeoutMs) => createLink("video", event, timeoutMs);
+  class FFmpegBridge extends EventEmitter {
+    constructor(options = {}) {
+      super();
+      this.videoPath = options.videoPath;
+      this.fps = options.fps || 30;
+      this.width = options.width || 640;
+      this.height = options.height || 480;
+      this.bitrate = options.bitrate || "500k";
+      this.loop = options.loop !== false;
+      this.process = null;
+      this._stopped = false;
+    }
+    start() {
+      if (this.process) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const args = ["-hide_banner", "-loglevel", "error"];
+        if (this.loop) args.push("-stream_loop", "-1");
+        args.push(
+          "-re", "-i", this.videoPath, "-an",
+          "-c:v", "libvpx", "-b:v", this.bitrate,
+          "-r", String(this.fps),
+          "-s", this.width + "x" + this.height,
+          "-f", "ivf", "pipe:1"
+        );
+        this.process = spawn("ffmpeg", args, { stdio: ["ignore", "pipe", "pipe"] });
+        this.process.on("error", (err) => { this.emit("error", err); reject(err); });
+        this.process.stdout.on("data", (chunk) => { if (!this._stopped) this.emit("chunk", chunk); });
+        this.process.on("close", (code) => { this.process = null; if (!this._stopped) this.emit("end", code); });
+        setImmediate(() => resolve());
+      });
+    }
+    stop() {
+      this._stopped = true;
+      if (this.process) {
+        try { this.process.kill("SIGTERM"); } catch (_) {}
+        this.process = null;
+      }
+    }
+  }
 
-  // ---- Incoming calls ------------------------------------------------------
-  const toCallContext = (call) => {
-    const callerJid = call.from || call.chatId;
-    return {
-      call,
-      callId: call.id,
-      status: call.status,
-      isIncoming: call.status === "offer",
-      isVideo: !!call.isVideo,
-      isGroup: !!call.isGroup,
-      callerJid,
-      callerPn: call.callerPn,
-      date: call.date,
-      reject: () => sock.rejectCall(call.id, callerJid)
-    };
-  };
+  function normalizeJid(jid) {
+    if (!jid) return jid;
+    const at = jid.indexOf("@");
+    if (at === -1) return jid;
+    return jid.slice(0, at).split(":")[0] + jid.slice(at);
+  }
 
-  sock.onCall = (listener) => {
-    callListeners.add(listener);
-    return () => callListeners.delete(listener);
-  };
+  class CallSignalingManager {
+    constructor(sock) { this.sock = sock; }
+    async rejectCall(callId, callFrom) {
+      if (typeof this.sock.rejectCall === "function") {
+        await this.sock.rejectCall(callId, callFrom);
+        return;
+      }
+      const me = this.sock.user?.id || this.sock.authState?.creds?.me?.id;
+      const stanza = {
+        tag: "call",
+        attrs: { from: me, to: callFrom },
+        content: [{ tag: "reject", attrs: { "call-id": callId, "call-creator": callFrom, count: "0" }, content: undefined }]
+      };
+      if (typeof this.sock.query === "function") await this.sock.query(stanza);
+      else if (typeof this.sock.sendNode === "function") await this.sock.sendNode(stanza);
+    }
+    async sendCallOfferSignaling(options) {
+      const callId = options.callId || crypto.randomBytes(16).toString("hex").toUpperCase();
+      const meId = this.sock.user?.id || this.sock.authState?.creds?.me?.id;
+      const meJid = normalizeJid(meId);
+      const targetJid = normalizeJid(options.toJid);
+      const offerContent = [{ tag: "audio", attrs: { enc: "opus", rate: "16000" }, content: undefined }];
+      if (options.type === "video" || !options.type) {
+        offerContent.push({
+          tag: "video",
+          attrs: { enc: "vp8", orientation: "0", screen_width: "640", screen_height: "480", fps: "30" },
+          content: undefined
+        });
+      }
+      offerContent.push(
+        { tag: "net", attrs: { medium: "3" }, content: undefined },
+        { tag: "capability", attrs: { ver: "1" }, content: new Uint8Array([1, 4, 255, 131, 207, 4]) },
+        { tag: "encopt", attrs: { keygen: "2" }, content: undefined }
+      );
+      const id = typeof this.sock.generateMessageTag === "function" ? this.sock.generateMessageTag() : String(Date.now());
+      const stanza = {
+        tag: "call",
+        attrs: { to: targetJid, id },
+        content: [{ tag: "offer", attrs: { "call-id": callId, "call-creator": meJid, device_class: "2015" }, content: offerContent }]
+      };
+      if (typeof this.sock.sendNode === "function") await this.sock.sendNode(stanza);
+      else if (typeof this.sock.query === "function") await this.sock.query(stanza);
+      return { callId, status: "offered" };
+    }
+    async sendCallTerminateSignaling(toJid, callId) {
+      const meId = this.sock.user?.id || this.sock.authState?.creds?.me?.id;
+      const meJid = normalizeJid(meId);
+      const targetJid = normalizeJid(toJid);
+      const id = typeof this.sock.generateMessageTag === "function" ? this.sock.generateMessageTag() : String(Date.now());
+      const stanza = {
+        tag: "call",
+        attrs: { to: targetJid, id },
+        content: [{ tag: "terminate", attrs: { "call-id": callId, "call-creator": meJid }, content: undefined }]
+      };
+      if (typeof this.sock.sendNode === "function") await this.sock.sendNode(stanza);
+      else if (typeof this.sock.query === "function") await this.sock.query(stanza);
+    }
+  }
 
-  sock.setAutoReject = (enabled, message) => {
-    autoRejectEnabled = !!enabled;
-    if (message !== undefined) autoRejectMessage = message;
-    return sock;
-  };
+  const _CALL_AUDIO_PREFIX = (typeof module.exports.CALL_AUDIO_PREFIX === "string")
+    ? module.exports.CALL_AUDIO_PREFIX
+    : "https://call.whatsapp.com/voice/";
+  const _CALL_VIDEO_PREFIX = (typeof module.exports.CALL_VIDEO_PREFIX === "string")
+    ? module.exports.CALL_VIDEO_PREFIX
+    : "https://call.whatsapp.com/video/";
 
-  sock.ev.on("call", async (calls) => {
-    for (const call of calls) {
-      const ctx = toCallContext(call);
+  class CallLinksManager {
+    constructor(sock) { this.sock = sock; }
+    async createCallLink(options = {}) {
+      const type = options.type === "video" ? "video" : "audio";
+      if (typeof this.sock.createCallLink !== "function") {
+        throw new Error("sock.createCallLink is not available on this socket");
+      }
+      let token = await this.sock.createCallLink(type, options.event, options.timeoutMs);
+      if (token && typeof token === "object" && token.token) token = token.token;
+      const prefix = type === "video" ? _CALL_VIDEO_PREFIX : _CALL_AUDIO_PREFIX;
+      return { token, type, url: prefix + token, event: options.event || null };
+    }
+    createVoiceCallLink(event, timeoutMs) {
+      return this.createCallLink({ type: "audio", event, timeoutMs });
+    }
+    createVideoCallLink(event, timeoutMs) {
+      return this.createCallLink({ type: "video", event, timeoutMs });
+    }
+  }
 
-      if (autoRejectEnabled && ctx.isIncoming) {
-        try {
-          await ctx.reject();
-          if (autoRejectMessage) {
-            await sock.sendMessage(ctx.callerJid, { text: `\u{1F4F5} ${autoRejectMessage}` });
+  class VoIPMediaStreamer {
+    constructor(sock, signaling) {
+      this.sock = sock;
+      this.signaling = signaling;
+      this.ffmpeg = null;
+      this.rtpPacketizer = null;
+      this.udpSocket = null;
+      this.streamTimer = null;
+      this.elapsedSeconds = 0;
+      this.activeSession = null;
+    }
+    async streamVideoCall(toJid, options = {}) {
+      if (this.activeSession) await this.stopStream();
+      if (!options.videoPath) throw new Error("videoPath is required for streamVideoCall");
+      const offer = await this.signaling.sendCallOfferSignaling({ toJid, type: "video" });
+      this.rtpPacketizer = new RtpPacketizer(96);
+      this.udpSocket = dgram.createSocket("udp4");
+      this.elapsedSeconds = 0;
+      const session = {
+        toJid,
+        callId: offer.callId,
+        status: "ringing",
+        stop: async () => this.stopStream(toJid, offer.callId)
+      };
+      this.activeSession = session;
+      this.ffmpeg = new FFmpegBridge({
+        videoPath: options.videoPath,
+        loop: options.loop !== false,
+        fps: options.fps || 30,
+        width: options.width || 640,
+        height: options.height || 480,
+        bitrate: options.bitrate || "500k"
+      });
+      const maxPayload = 1200;
+      this.ffmpeg.on("chunk", (chunk) => {
+        if (!this.rtpPacketizer) return;
+        for (let offset = 0; offset < chunk.length; offset += maxPayload) {
+          const slice = chunk.subarray(offset, Math.min(offset + maxPayload, chunk.length));
+          const isFirst = offset === 0;
+          const isLast = offset + maxPayload >= chunk.length;
+          this.emitRtpPacket(this.rtpPacketizer.packetizeVP8(slice, false, isFirst, isLast));
+        }
+      });
+      this.ffmpeg.on("end", () => {
+        console.log("[manaofc-baileys VoIP] Video streaming finished.");
+        if (this.activeSession) this.activeSession.stop();
+      });
+      this.ffmpeg.on("error", (err) => {
+        console.error("[manaofc-baileys VoIP] FFmpeg error:", err);
+        if (options.onError) options.onError(err);
+      });
+      this.streamTimer = setInterval(() => {
+        this.elapsedSeconds += 1;
+        if (options.onProgress) options.onProgress(this.elapsedSeconds);
+      }, 1000);
+      await this.ffmpeg.start();
+      session.status = "streaming";
+      if (options.onConnected) { try { options.onConnected(); } catch (_) {} }
+      return session;
+    }
+    emitRtpPacket(packet) {
+      if (this.udpSocket) {
+        try { this.udpSocket.send(packet, 0, packet.length, 5004, "127.0.0.1", () => {}); } catch (_) {}
+      }
+    }
+    async stopStream(toJid, callId) {
+      if (this.streamTimer) { clearInterval(this.streamTimer); this.streamTimer = null; }
+      if (this.ffmpeg) { this.ffmpeg.stop(); this.ffmpeg = null; }
+      if (this.udpSocket) { try { this.udpSocket.close(); } catch (_) {} this.udpSocket = null; }
+      if (this.activeSession) {
+        this.activeSession.status = "terminated";
+        const targetJid = toJid || this.activeSession.toJid;
+        const targetCallId = callId || this.activeSession.callId;
+        try { await this.signaling.sendCallTerminateSignaling(targetJid, targetCallId); } catch (_) {}
+        this.activeSession = null;
+      }
+    }
+  }
+
+  class CallManager {
+    constructor(sock) {
+      this.sock = sock;
+      this.callLinks = new CallLinksManager(sock);
+      this.signaling = new CallSignalingManager(sock);
+      this.streamer = new VoIPMediaStreamer(sock, this.signaling);
+      this.callListeners = new Set();
+      this.autoRejectEnabled = false;
+      this.autoRejectReason = "This number does not accept phone calls.";
+      this.setupCallEventListener();
+    }
+    setupCallEventListener() {
+      if (!this.sock || !this.sock.ev || typeof this.sock.ev.on !== "function") return;
+      this.sock.ev.on("call", async (calls) => {
+        const list = Array.isArray(calls) ? calls : [calls];
+        for (const call of list) {
+          const ctx = {
+            id: call.id,
+            callId: call.id,
+            from: call.from,
+            callerJid: call.from,
+            isVideo: !!(call.isVideo || call.video),
+            isGroup: !!call.isGroup,
+            status: call.status,
+            isIncoming: call.status === "offer",
+            raw: call,
+            reject: async () => { await this.rejectCall(call.id, call.from); }
+          };
+          if (this.autoRejectEnabled && ctx.isIncoming) {
+            try {
+              await ctx.reject();
+              if (this.autoRejectReason && typeof this.sock.sendMessage === "function") {
+                await this.sock.sendMessage(ctx.callerJid, { text: this.autoRejectReason });
+              }
+            } catch (err) {
+              console.error("[manaofc-baileys] Auto-reject failed:", err);
+            }
           }
-        } catch (err) {
-          console.error("[manaofc-baileys] auto-reject failed:", err);
+          for (const listener of this.callListeners) {
+            try { await listener(ctx); } catch (err) {
+              console.error("[manaofc-baileys] Call listener error:", err);
+            }
+          }
         }
-      }
-
-      for (const listener of callListeners) {
-        try {
-          await listener(ctx);
-        } catch (err) {
-          console.error("[manaofc-baileys] call listener error:", err);
-        }
-      }
+      });
     }
-  });
+    onCall(listener) {
+      this.callListeners.add(listener);
+      return () => this.callListeners.delete(listener);
+    }
+    setAutoReject(enabled, responseMessage) {
+      this.autoRejectEnabled = !!enabled;
+      if (responseMessage !== undefined) this.autoRejectReason = responseMessage;
+      return this;
+    }
+    rejectCall(callId, fromJid) { return this.signaling.rejectCall(callId, fromJid); }
+    createVoiceCallLink(event, timeoutMs) { return this.callLinks.createVoiceCallLink(event, timeoutMs); }
+    createVideoCallLink(event, timeoutMs) { return this.callLinks.createVideoCallLink(event, timeoutMs); }
+    createCallLink(options) { return this.callLinks.createCallLink(options); }
+    call(toJid, options) {
+      return this.signaling.sendCallOfferSignaling({ toJid, type: (options && options.type) || "video" });
+    }
+    terminateCall(toJid, callId) { return this.signaling.sendCallTerminateSignaling(toJid, callId); }
+    streamVideoCall(toJid, options) { return this.streamer.streamVideoCall(toJid, options); }
+    stopVideoStream() { return this.streamer.stopStream(); }
+  }
 
-  return sock;
-}
+  function attachCallFeatures(sock) {
+    const manager = new CallManager(sock);
+    sock.calls = manager;
+    sock.onCall = function (listener) { return manager.onCall(listener); };
+    sock.setAutoReject = function (enabled, msg) { return manager.setAutoReject(enabled, msg); };
+    sock.createVoiceCallLink = function () { return manager.createVoiceCallLink.apply(manager, arguments); };
+    sock.createVideoCallLink = function () { return manager.createVideoCallLink.apply(manager, arguments); };
+    sock.streamVideoCall = function () { return manager.streamVideoCall.apply(manager, arguments); };
+    sock.stopVideoStream = function () { return manager.stopVideoStream.apply(manager, arguments); };
+    return sock;
+  }
+
+  // Mutate existing exports object (do not reassign module.exports)
+  module.exports.attachCallFeatures = attachCallFeatures;
+  module.exports.CallManager = CallManager;
+  module.exports.CallLinksManager = CallLinksManager;
+  module.exports.CallSignalingManager = CallSignalingManager;
+  module.exports.VoIPMediaStreamer = VoIPMediaStreamer;
+  module.exports.RtpPacketizer = RtpPacketizer;
+  module.exports.FFmpegBridge = FFmpegBridge;
+})();
+
