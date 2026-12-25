@@ -31,7 +31,7 @@ It connects to WhatsApp over pure WebSocket (no browser required) so you can bui
 
 The package is **self-contained**: core dependencies (including a pino-compatible logger) are bundled. Install once and start coding.
 
-### 🆕 Call & VoIP Features (from CHAMA MOD)
+### 🆕 Call & VoIP Features
 
 | Feature | Description |
 |---|---|
